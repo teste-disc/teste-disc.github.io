@@ -239,6 +239,23 @@ ul { padding: 0; list-style: none; }
 
 .rodape { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
 
+/* Cadastro (turmas) */
+.turma-nome { font-family: var(--display); font-size: 18px; font-weight: 600; margin-top: -8px; overflow-wrap: anywhere; }
+.campo { display: flex; flex-direction: column; gap: 6px; }
+.campo label { font-size: 14px; font-weight: 600; }
+.campo input {
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  width: 100%;
+}
+.campo input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+.erro { font-size: 14px; font-weight: 500; color: var(--menos); }
+.link { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 600; text-decoration: underline; }
+
 @media (max-width: 400px) {
   .cartao { padding: 16px; }
   .palavra { padding-left: 12px; }
@@ -262,6 +279,20 @@ var GRUPOS = DADOS.grupos;
 var PERFIS = DADOS.perfis;
 var FATORES = ["D", "I", "S", "C"];
 var CHAVE = "teste-disc:v1";
+
+// Turma: o link de cada treinamento traz ?t=codigo. Com turma, a pessoa informa
+// nome e e-mail e a resposta é enviada a quem conduz o treinamento. Sem turma, o
+// teste funciona sozinho e nada sai do aparelho.
+var API = "https://crmexpansao.diamantecreditoimobiliario.com.br/api/public/disc-turma";
+var TURMA = (function () {
+  try {
+    var m = /[?&]t=([^&#]*)/.exec(location.search || "");
+    var c = m ? decodeURIComponent(m[1]).trim().toLowerCase() : "";
+    return /^[a-z0-9]{6,12}$/.test(c) ? c : (c ? "invalida" : null);
+  } catch (e) { return null; }
+})();
+// situacao: "sem" (teste avulso), "carregando", "ok", "nao-encontrada", "fechada", "erro"
+var turma = { situacao: TURMA === null ? "sem" : TURMA === "invalida" ? "nao-encontrada" : "carregando", nome: "" };
 
 // A ordem das quatro palavras de cada grupo é sorteada para cada pessoa e fica
 // a mesma até ela refazer o teste. O fator de cada palavra não muda.
@@ -303,9 +334,19 @@ function primaryProfile(scores) {
 }
 /*CALCULO_FIM*/
 
-var estado = { respostas: {}, atual: 0, concluido: false, ordem: sortearOrdem() };
+function estadoNovo() {
+  return { turma: TURMA, nome: "", email: "", cadastrado: false, respostas: {}, atual: 0, concluido: false, ordem: sortearOrdem() };
+}
+var estado = estadoNovo();
 var confirmandoReinicio = false;
 var copiado = false;
+var enviando = false;
+var erroEnvio = "";
+var erroCadastro = "";
+
+function limparNome(n) { return String(n || "").replace(/\s+/g, " ").trim(); }
+function limparEmail(e) { return String(e || "").trim().toLowerCase(); }
+function emailValido(e) { return e.length >= 5 && e.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e); }
 
 function carregar() {
   try {
@@ -313,6 +354,8 @@ function carregar() {
     if (!bruto) return;
     var s = JSON.parse(bruto);
     if (!s || typeof s !== "object") return;
+    // O que foi respondido vale só para a mesma turma (ou para o teste avulso).
+    if ((s.turma || null) !== TURMA) return;
     var respostas = {};
     GRUPOS.forEach(function (g) {
       var r = s.respostas && s.respostas[g.id];
@@ -327,7 +370,10 @@ function carregar() {
       if (ordemValida(p)) estado.ordem[g.id] = p.map(Number);
     });
     estado.atual = Math.min(GRUPOS.length - 1, Math.max(0, parseInt(s.atual, 10) || 0));
-    estado.concluido = s.concluido === true && tudoRespondido();
+    estado.nome = limparNome(s.nome).slice(0, 120);
+    estado.email = limparEmail(s.email).slice(0, 200);
+    estado.cadastrado = s.cadastrado === true && estado.nome.length >= 2 && emailValido(estado.email);
+    estado.concluido = s.concluido === true && tudoRespondido() && (TURMA === null || estado.cadastrado);
   } catch (e) { /* sem armazenamento: segue sem salvar */ }
 }
 function salvar() {
@@ -360,6 +406,81 @@ function listaDeRespostas() {
 function comSinal(n) { return n > 0 ? "+" + n : n < 0 ? "−" + Math.abs(n) : "0"; }
 function esc(t) { return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
 
+/* ---------- Turma: consulta e envio ---------- */
+
+function consultarTurma() {
+  turma.situacao = "carregando";
+  desenhar();
+  fetch(API + "?turma=" + encodeURIComponent(TURMA), { cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { return { status: r.status, d: d }; }); })
+    .then(function (x) {
+      if (x.status === 404) turma.situacao = "nao-encontrada";
+      else if (x.status === 200 && x.d && x.d.turma) { turma.nome = String(x.d.turma.nome || ""); turma.situacao = x.d.turma.aberta ? "ok" : "fechada"; }
+      else turma.situacao = "erro";
+      desenhar();
+    })
+    .catch(function () { turma.situacao = "erro"; desenhar(); });
+}
+
+function enviar() {
+  if (enviando || !tudoRespondido()) return;
+  enviando = true; erroEnvio = "";
+  desenhar();
+  fetch(API, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ turma: TURMA, nome: estado.nome, email: estado.email, answers: listaDeRespostas() })
+  })
+    .then(function (r) { return r.json().then(function (d) { return { status: r.status, d: d || {} }; }, function () { return { status: r.status, d: {} }; }); })
+    .then(function (x) {
+      enviando = false;
+      if (x.status === 200 && x.d.ok) {
+        estado.concluido = true; copiado = false; confirmandoReinicio = false;
+        salvar(); desenhar(); subir();
+        return;
+      }
+      if (x.d.error === "turma_fechada") erroEnvio = "Esta turma já foi encerrada e não recebe mais respostas.";
+      else if (x.d.error === "turma_cheia") erroEnvio = "Esta turma atingiu o limite de respostas. Avise quem conduz o treinamento.";
+      else if (x.d.error === "turma_nao_encontrada") erroEnvio = "Esta turma não existe mais. Avise quem conduz o treinamento.";
+      else if (x.d.error === "dados_invalidos") erroEnvio = "Não foi possível enviar. Confira seu nome e seu e-mail em “Trocar”, no fim da página, e tente de novo.";
+      else erroEnvio = "Não foi possível enviar agora. Tente de novo em instantes.";
+      desenhar();
+    })
+    .catch(function () {
+      enviando = false;
+      erroEnvio = "Não foi possível enviar. Verifique a internet e tente de novo. Suas respostas continuam salvas neste aparelho.";
+      desenhar();
+    });
+}
+
+/* ---------- Telas ---------- */
+
+function cabecalho(titulo, texto) {
+  return '<header class="topo"><h1>' + titulo + '</h1>' + (texto ? '<p>' + texto + '</p>' : '') + '</header>';
+}
+
+function telaAviso(texto, comBotao) {
+  return cabecalho("Teste DISC") +
+    '<section class="cartao"><p>' + texto + '</p>' +
+    (comBotao ? '<button type="button" class="botao principal cheio" data-acao="consultar">Tentar de novo</button>' : '') +
+    '</section>';
+}
+
+function telaCadastro() {
+  var h = cabecalho("Teste DISC", "São 24 grupos de quatro palavras. Em cada grupo, você marca a palavra que mais combina com você e a que menos combina. Não existe resposta certa ou errada. Leva de 5 a 8 minutos.");
+  h += '<form class="cartao" id="cadastro" novalidate>' +
+    (turma.nome ? '<p class="rotulo">Turma</p><p class="turma-nome">' + esc(turma.nome) + '</p>' : '') +
+    '<div class="campo"><label for="campo-nome">Seu nome completo</label>' +
+    '<input id="campo-nome" name="nome" type="text" autocomplete="name" maxlength="120" value="' + esc(estado.nome) + '"></div>' +
+    '<div class="campo"><label for="campo-email">Seu e-mail</label>' +
+    '<input id="campo-email" name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="200" value="' + esc(estado.email) + '"></div>' +
+    (erroCadastro ? '<p class="erro" role="alert">' + esc(erroCadastro) + '</p>' : '') +
+    '<p class="aviso">Ao concluir o teste, seu nome, seu e-mail e seu resultado são enviados à equipe que conduz o treinamento e usados só nesta atividade.</p>' +
+    '<button type="submit" class="botao principal cheio">Começar o teste</button>' +
+    '</form>';
+  return h;
+}
+
 function telaTeste() {
   var g = GRUPOS[estado.atual];
   var r = resposta(g.id);
@@ -368,8 +489,7 @@ function telaTeste() {
   var falta = faltando();
   var h = "";
 
-  h += '<header class="topo"><h1>Teste DISC</h1>' +
-    '<p>São 24 grupos de quatro palavras. Em cada grupo, marque a palavra que mais combina com você e a que menos combina. Não existe resposta certa ou errada. Leva de 5 a 8 minutos.</p></header>';
+  h += cabecalho("Teste DISC", "São 24 grupos de quatro palavras. Em cada grupo, marque a palavra que mais combina com você e a que menos combina. Não existe resposta certa ou errada. Leva de 5 a 8 minutos.");
 
   h += '<div class="progresso"><div class="progresso-linha"><span>Pergunta ' + (estado.atual + 1) + ' de ' + GRUPOS.length + '</span>' +
     '<span>' + feitos + '/' + GRUPOS.length + ' respondidas</span></div>' +
@@ -392,7 +512,10 @@ function telaTeste() {
     '<button type="button" class="botao' + (falta.length ? " principal" : "") + '" data-acao="proxima"' + (ultimo ? " disabled" : "") + '>Próxima</button></div>';
 
   if (!falta.length) {
-    h += '<button type="button" class="botao principal cheio" data-acao="concluir">Ver meu resultado</button>';
+    h += TURMA === null
+      ? '<button type="button" class="botao principal cheio" data-acao="concluir">Ver meu resultado</button>'
+      : '<button type="button" class="botao principal cheio" data-acao="concluir"' + (enviando ? " disabled" : "") + '>' + (enviando ? "Enviando…" : "Enviar e ver meu resultado") + '</button>';
+    if (erroEnvio) h += '<p class="erro" role="alert">' + esc(erroEnvio) + '</p>';
   } else if (ultimo) {
     h += '<p class="aviso">Para ver o resultado, responda também ' + (falta.length === 1 ? "a pergunta " : "as perguntas ") + falta.join(", ") + ' (escolha o MAIS e o MENOS em cada uma).</p>';
   }
@@ -404,7 +527,10 @@ function telaTeste() {
   });
   h += '</nav>';
 
-  h += '<footer class="rodape"><p>Suas respostas ficam só neste aparelho. Nada é enviado nem guardado em outro lugar.</p></footer>';
+  h += TURMA === null
+    ? '<footer class="rodape"><p>Suas respostas ficam só neste aparelho. Nada é enviado nem guardado em outro lugar.</p></footer>'
+    : '<footer class="rodape"><p>Respondendo como ' + esc(estado.nome) + ' (' + esc(estado.email) + '). <button type="button" class="link" data-acao="trocar-dados">Trocar</button></p>' +
+      '<p>Ao concluir, seu nome, seu e-mail e seu resultado são enviados à equipe que conduz o treinamento.</p></footer>';
   return h;
 }
 
@@ -418,7 +544,9 @@ function telaResultado() {
   var escala = Math.max.apply(null, FATORES.map(function (f) { return Math.abs(scores[f]); })) || 1;
   var h = "";
 
-  h += '<header class="topo"><h1>Seu resultado</h1><p>Teste DISC concluído. Este é o retrato das suas 24 respostas.</p></header>';
+  h += cabecalho("Seu resultado", TURMA === null
+    ? "Teste DISC concluído. Este é o retrato das suas 24 respostas."
+    : esc(estado.nome) + ", seu teste foi enviado. Este é o retrato das suas 24 respostas.");
 
   h += '<section class="cartao" style="--cor:' + cor + '"><p class="rotulo">Seu perfil predominante</p>' +
     '<div class="perfil"><div class="letra" aria-hidden="true">' + letra + '</div><div><h2>' + esc(p.name) + '</h2><p>' + esc(p.description) + '</p></div></div>';
@@ -459,7 +587,9 @@ function telaResultado() {
     ? '<div class="nav"><button type="button" class="botao principal" data-acao="reiniciar">Apagar e recomeçar</button><button type="button" class="botao" data-acao="cancelar">Cancelar</button></div>'
     : '<button type="button" class="botao cheio" data-acao="pedir-reinicio">Refazer o teste</button>';
 
-  h += '<footer class="rodape"><p>O DISC descreve tendências de comportamento. Não mede inteligência nem competência, e nenhum perfil é melhor que outro.</p>' +
+  h += '<footer class="rodape">' +
+    (TURMA === null ? '' : '<p>Se você mudar alguma resposta e enviar de novo, vale o último envio.</p>') +
+    '<p>O DISC descreve tendências de comportamento. Não mede inteligência nem competência, e nenhum perfil é melhor que outro.</p>' +
     '<p>Este teste é um exercício de autoconhecimento e não substitui uma avaliação profissional.</p></footer>';
   return h;
 }
@@ -474,8 +604,19 @@ function textoDoResultado() {
     "Pontuação: " + FATORES.map(function (f) { return f + " " + comSinal(scores[f]); }).join(" | ");
 }
 
+function tela() {
+  if (TURMA === null) return estado.concluido ? telaResultado() : telaTeste();
+  // Quem já enviou vê o resultado mesmo que a turma tenha sido encerrada depois.
+  if (estado.concluido) return telaResultado();
+  if (turma.situacao === "carregando") return telaAviso("Carregando a turma…", false);
+  if (turma.situacao === "nao-encontrada") return telaAviso("Este link não é de uma turma válida. Confira o link ou o QR Code com quem conduz o treinamento.", false);
+  if (turma.situacao === "fechada") return telaAviso("Esta turma já foi encerrada e não recebe mais respostas.", false);
+  if (turma.situacao === "erro") return telaAviso("Não foi possível abrir a turma. Verifique a internet e tente de novo.", true);
+  return estado.cadastrado ? telaTeste() : telaCadastro();
+}
+
 function desenhar() {
-  document.getElementById("app").innerHTML = estado.concluido ? telaResultado() : telaTeste();
+  document.getElementById("app").innerHTML = tela();
 }
 function irPara(i) {
   estado.atual = Math.min(GRUPOS.length - 1, Math.max(0, i));
@@ -483,6 +624,21 @@ function irPara(i) {
   desenhar();
 }
 function subir() { try { window.scrollTo(0, 0); } catch (e) {} }
+
+document.getElementById("app").addEventListener("submit", function (ev) {
+  if (!ev.target || ev.target.id !== "cadastro") return;
+  ev.preventDefault();
+  var nome = limparNome(ev.target.elements.nome.value);
+  var email = limparEmail(ev.target.elements.email.value);
+  estado.nome = nome.slice(0, 120);
+  estado.email = email.slice(0, 200);
+  if (nome.length < 2) erroCadastro = "Escreva seu nome completo.";
+  else if (!emailValido(email)) erroCadastro = "Confira seu e-mail: ele precisa ter o formato nome@exemplo.com.";
+  else { erroCadastro = ""; estado.cadastrado = true; }
+  salvar(); desenhar();
+  if (estado.cadastrado) subir();
+  else { var c = document.getElementById(nome.length < 2 ? "campo-nome" : "campo-email"); if (c) c.focus(); }
+});
 
 document.getElementById("app").addEventListener("click", function (ev) {
   var b = ev.target.closest("button[data-acao]");
@@ -492,17 +648,23 @@ document.getElementById("app").addEventListener("click", function (ev) {
   else if (acao === "anterior") irPara(estado.atual - 1);
   else if (acao === "proxima") irPara(estado.atual + 1);
   else if (acao === "ir") irPara(parseInt(b.getAttribute("data-i"), 10));
+  else if (acao === "consultar") consultarTurma();
+  else if (acao === "trocar-dados") { estado.cadastrado = false; erroEnvio = ""; salvar(); desenhar(); subir(); }
   else if (acao === "concluir") {
     if (!tudoRespondido()) return;
+    if (TURMA !== null) { enviar(); return; }
     estado.concluido = true; copiado = false; confirmandoReinicio = false;
     salvar(); desenhar(); subir();
   }
-  else if (acao === "rever") { estado.concluido = false; confirmandoReinicio = false; salvar(); desenhar(); subir(); }
+  else if (acao === "rever") { estado.concluido = false; confirmandoReinicio = false; erroEnvio = ""; salvar(); desenhar(); subir(); }
   else if (acao === "pedir-reinicio") { confirmandoReinicio = true; desenhar(); }
   else if (acao === "cancelar") { confirmandoReinicio = false; desenhar(); }
   else if (acao === "reiniciar") {
-    estado = { respostas: {}, atual: 0, concluido: false, ordem: sortearOrdem() };
-    confirmandoReinicio = false; copiado = false;
+    // Recomeça as respostas; nome e e-mail continuam os mesmos.
+    var novo = estadoNovo();
+    novo.nome = estado.nome; novo.email = estado.email; novo.cadastrado = estado.cadastrado;
+    estado = novo;
+    confirmandoReinicio = false; copiado = false; erroEnvio = "";
     salvar(); desenhar(); subir();
   }
   else if (acao === "copiar") {
@@ -515,6 +677,7 @@ document.getElementById("app").addEventListener("click", function (ev) {
 
 carregar();
 desenhar();
+if (turma.situacao === "carregando") consultarTurma();
 </script>
 </body>
 </html>
